@@ -1,0 +1,10 @@
+{
+  "id": "excoris-sync",
+  "name": "Excoris Sync",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync this vault with an end-to-end encrypted Exodus Vault on excor.is, so your AIs can read and add to it.",
+  "author": "Excoris",
+  "authorUrl": "https://excor.is",
+  "isDesktopOnly": false
+}
