@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.png" width="112" alt="Excoris Sync logo"></p>
+
 # Excoris Sync
 
 Keep an Obsidian vault in step with an end-to-end encrypted **Exodus Vault** on [excor.is](https://excor.is), so the AIs you use (Claude, ChatGPT, Cursor, Claude Code and others) can read your notes and add to them while they work.
