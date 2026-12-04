@@ -1,7 +1,7 @@
 {
   "id": "excoris-sync",
   "name": "Excoris Sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minAppVersion": "1.4.0",
   "description": "End-to-end encrypted sync for notes, attachments, settings, themes and plugins, with version history. Your AIs can read and add to it.",
   "author": "Excoris",

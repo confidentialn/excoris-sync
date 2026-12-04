@@ -2414,6 +2414,7 @@ const MAX_FILE = 25 * 1024 * 1024;
 const CONFIG_FILES = ["app.json", "appearance.json", "hotkeys.json", "core-plugins.json", "community-plugins.json"];
 const PLUGIN_FILES = ["main.js", "manifest.json", "styles.css", "data.json"];
 const OWN_ID = "excoris-sync";
+const SETUP_URL = "https://excor.is/for/obsidian?from=plugin";
 
 const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
@@ -2443,8 +2444,10 @@ module.exports = class ExcorisSync extends Plugin {
     this.addCommand({ id: "recover-deleted", name: "Recover deleted notes", callback: () => {
       if (this.ready()) new DeletedModal(this.app, this).open();
     } });
+    this.addCommand({ id: "set-up", name: "Set up: get a free Exodus Vault on excor.is", callback: () => window.open(SETUP_URL) });
     this.schedule();
     this.app.workspace.onLayoutReady(() => {          // after startup, so indexing existing files doesn't fire events
+      if (!this.ready()) this.welcome();
       this.registerEvent(this.app.vault.on("modify", (f) => this.soon(f)));
       this.registerEvent(this.app.vault.on("create", (f) => this.soon(f)));
       this.registerEvent(this.app.vault.on("delete", (f) => this.soon(f)));
@@ -2453,6 +2456,14 @@ module.exports = class ExcorisSync extends Plugin {
   }
 
   onunload() { window.clearTimeout(this._t); }
+
+  welcome() {   // first run: point people at the site to make a vault and copy its link
+    const frag = document.createDocumentFragment();
+    frag.append("Excoris Sync isn't set up yet. Make a free Exodus Vault on ");
+    const a = document.createElement("a"); a.href = SETUP_URL; a.textContent = "excor.is"; a.target = "_blank";
+    frag.append(a, ", copy its connector link, then paste it in Settings → Excoris Sync.");
+    new Notice(frag, 15000);
+  }
 
   schedule() {
     if (this._iv) window.clearInterval(this._iv);
@@ -2794,6 +2805,8 @@ class SyncTab extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
   display() {
     const el = this.containerEl, s = this.plugin.settings; el.empty();
+    new Setting(el).setName("New to Excoris?").setDesc("Make a free Exodus Vault on excor.is first (no email or password needed), then copy its connector link and paste it below.")
+      .addButton((b) => b.setButtonText("Open excor.is").setCta().onClick(() => window.open(SETUP_URL)));
     el.createEl("p", { text: "On excor.is, open your vault, go to AIs & links, and copy the connector link for an AI that's in this vault. Paste it here. It holds the vault key: everything is encrypted on this device with it before it's sent." });
     el.createEl("p", { cls: "mod-warning", text: "Keep it private: the link and key are saved in this vault's plugin settings file (data.json). It is never synced. If you back up this vault with git, iCloud or a shared folder, exclude that file." });
     new Setting(el).setName("Connector link").setDesc("Looks like https://excor.is/c/agt_…/12/…/mcp")
