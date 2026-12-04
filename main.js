@@ -2415,6 +2415,7 @@ const CONFIG_FILES = ["app.json", "appearance.json", "hotkeys.json", "core-plugi
 const PLUGIN_FILES = ["main.js", "manifest.json", "styles.css", "data.json"];
 const OWN_ID = "excoris-sync";
 const SETUP_URL = "https://excor.is/for/obsidian?from=plugin";
+const CONNECT_URL = "https://excor.is/connect.html?from=obsidian";   // connector address + steps; no key in it
 
 const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
@@ -2445,6 +2446,7 @@ module.exports = class ExcorisSync extends Plugin {
       if (this.ready()) new DeletedModal(this.app, this).open();
     } });
     this.addCommand({ id: "set-up", name: "Set up: get a free Exodus Vault on excor.is", callback: () => window.open(SETUP_URL) });
+    this.addCommand({ id: "connect-ai", name: "Connect your AI (Claude, ChatGPT…) to this vault", callback: () => window.open(CONNECT_URL) });
     this.schedule();
     this.app.workspace.onLayoutReady(() => {          // after startup, so indexing existing files doesn't fire events
       if (!this.ready()) this.welcome();
@@ -2825,6 +2827,9 @@ class SyncTab extends PluginSettingTab {
     new Setting(el).setName("Folders to keep private").setDesc("One folder per line. Notes and files in these folders never leave this device.")
       .addTextArea((t) => t.setPlaceholder("Journal\nPrivate/Health").setValue(s.excluded.join("\n")).onChange(async (v) => {
         s.excluded = v.split("\n").map((x) => x.trim().replace(/^\/|\/$/g, "")).filter(Boolean); await this.plugin.saveData(s); }));
+    new Setting(el).setName("Connect your AI").setDesc("Opens excor.is with the connector address to add in Claude, ChatGPT or another AI app. "
+      + "When the app asks you to sign in, pick an AI that's in this vault. Nothing secret is shown or copied here.")
+      .addButton((b) => b.setButtonText("Connect your AI").onClick(() => window.open(CONNECT_URL)));
     new Setting(el).setName("Sync now").addButton((b) => b.setButtonText("Sync").onClick(() => this.plugin.sync(true)));
     new Setting(el).setName("Version history").setDesc("Every earlier version of a note is kept for a year. Open a note and run \"Show version history of this note\", or recover deleted notes here.")
       .addButton((b) => b.setButtonText("Recover deleted notes").onClick(() => new DeletedModal(this.app, this.plugin).open()));
