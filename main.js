@@ -5,33 +5,63 @@ const naclModule = { exports: {} };
 })(naclModule);
 /* Excoris Sync: keeps an Obsidian vault and an Exodus Vault (https://excor.is) in step.
  * Notes are encrypted here with your vault key before they leave Obsidian; Excoris only stores ciphertext.
- * Never silently overwrites: if a note changed in both places since the last sync, both versions are kept. */
-const { Plugin, PluginSettingTab, Setting, Notice, TFile, normalizePath, requestUrl } = require("obsidian");
+ * Never silently overwrites: if a note changed in both places since the last sync, both versions are kept.
+ *
+ * 1.1.0: notes are keyed by their full path (folders kept, same name in two folders is fine); deletions and renames
+ * sync; one bad note can't stop the rest; a wrong key stops with a clear message; only changed files are re-read and
+ * only changed notes are downloaded between full syncs; excluded folders; notes only (attachments stay local). */
+const { Plugin, PluginSettingTab, Setting, Notice, TFile, TFolder, normalizePath, requestUrl } = require("obsidian");
 const nacl = naclModule.exports;
 
-const DEFAULTS = { link: "", base: "https://excor.is", token: "", room: 0, key: "", everyMinutes: 5, lastSync: 0, known: {} };
+const DEFAULTS = { link: "", base: "https://excor.is", token: "", room: 0, key: "", everyMinutes: 5, lastSync: 0, lastFull: 0,
+  remoteTs: 0, known: {}, renames: [], excluded: [], version: 2 };
+const FULL_EVERY = 30 * 60 * 1000;            // a full sync (which also spots deletions on excor.is) at least every 30 min
+const CONFLICT = / \(from Excoris \d{4}-\d{2}-\d{2}\)$/;   // conflict copies stay local
 
 const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
 const hex = (u8) => [...u8].map((b) => b.toString(16).padStart(2, "0")).join("");
 async function sha(text) { return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))).slice(0, 16); }
+const titleOf = (path) => path.replace(/\.md$/i, "");                          // "Folder/Note.md" -> "Folder/Note"
+const keyOf = (title) => title.trim().toLowerCase();
+const safePath = (title) => title.split("/").map((p) => p.replace(/[\\:*?"<>|#^[\]]/g, " ").trim() || "untitled").join("/");
 
 module.exports = class ExcorisSync extends Plugin {
   async onload() {
-    this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    const saved = await this.loadData();
+    this.settings = Object.assign({}, DEFAULTS, saved);
+    if (saved && saved.version !== 2) {          // 1.0 keyed notes by name only: move folder notes to full paths on next sync
+      this.settings.known = {}; this.settings.version = 2; this.settings.migrate = !!this.settings.token; this.settings.remoteTs = 0;
+    }
     this.addSettingTab(new SyncTab(this.app, this));
     this.addRibbonIcon("refresh-cw", "Sync with Excoris", () => this.sync(true));
     this.addCommand({ id: "excoris-sync-now", name: "Sync now", callback: () => this.sync(true) });
-    this.registerInterval(window.setInterval(() => this.sync(false), Math.max(1, this.settings.everyMinutes) * 60000));
-    this.registerEvent(this.app.vault.on("modify", (f) => this.soon(f)));
-    this.registerEvent(this.app.vault.on("create", (f) => this.soon(f)));
+    this.schedule();
+    this.app.workspace.onLayoutReady(() => {          // after startup, so indexing existing files doesn't fire events
+      this.registerEvent(this.app.vault.on("modify", (f) => this.soon(f)));
+      this.registerEvent(this.app.vault.on("create", (f) => this.soon(f)));
+      this.registerEvent(this.app.vault.on("delete", (f) => this.soon(f)));
+      this.registerEvent(this.app.vault.on("rename", (f, oldPath) => this.renamed(f, oldPath)));
+    });
   }
 
-  onunload() { clearTimeout(this._t); }
+  onunload() { clearTimeout(this._t); if (this._iv) window.clearInterval(this._iv); }
+
+  schedule() {
+    if (this._iv) window.clearInterval(this._iv);
+    this._iv = window.setInterval(() => this.sync(false), Math.max(1, this.settings.everyMinutes) * 60000);
+  }
 
   soon(f) {
     if (!(f instanceof TFile) || f.extension !== "md" || !this.ready()) return;
     clearTimeout(this._t); this._t = setTimeout(() => this.sync(false), 4000);  // batch quick edits
+  }
+
+  renamed(f, oldPath) {
+    if (!(f instanceof TFile) || f.extension !== "md" || !/\.md$/i.test(oldPath)) return;
+    const from = keyOf(titleOf(oldPath));
+    if (this.settings.known[from]) this.settings.renames.push({ from, to: keyOf(titleOf(f.path)) });
+    this.soon(f);
   }
 
   ready() { return this.settings.token && this.settings.room && this.settings.key; }
@@ -50,7 +80,7 @@ module.exports = class ExcorisSync extends Plugin {
 
   async noteId(title) {  // same id the website and AIs use: HMAC-SHA256(vault key, lowercased title), 24 hex chars
     this._hk = this._hk || await crypto.subtle.importKey("raw", this.box(), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    return hex(new Uint8Array(await crypto.subtle.sign("HMAC", this._hk, new TextEncoder().encode(title.trim().toLowerCase())))).slice(0, 24);
+    return hex(new Uint8Array(await crypto.subtle.sign("HMAC", this._hk, new TextEncoder().encode(keyOf(title))))).slice(0, 24);
   }
 
   async api(method, path, body) {
@@ -61,43 +91,126 @@ module.exports = class ExcorisSync extends Plugin {
     return r.json;
   }
 
+  excluded(path) {
+    return this.settings.excluded.some((d) => d && (path === d || path.startsWith(d.replace(/\/$/, "") + "/")));
+  }
+
+  async ensureFolder(path) {
+    const dir = path.split("/").slice(0, -1);
+    for (let i = 1; i <= dir.length; i++) {
+      const p = normalizePath(dir.slice(0, i).join("/"));
+      if (!this.app.vault.getAbstractFileByPath(p)) await this.app.vault.createFolder(p);
+    }
+  }
+
+  async push(k, title, text, lh, f, id) {
+    const nid = id || await this.noteId(title);
+    const r = await this.api("PUT", `/rooms/${this.settings.room}/vault/${nid}`, { title: this.enc(title), body: this.enc(text) });
+    this.settings.known[k] = { local: lh, remote: r.ts || 0, title, id: nid, mtime: f ? f.stat.mtime : 0 };
+  }
+
   async sync(loud) {
     if (!this.ready() || this._busy) { if (loud && !this.ready()) new Notice("Excoris Sync: paste your vault's connector link in the settings first."); return; }
     this._busy = true;
-    const s = this.settings, known = s.known;  // known[title] = {local: hash, remote: ts} at the last sync
-    let pushed = 0, pulled = 0, conflicts = 0;
+    const s = this.settings, known = s.known;
+    const full = loud || !s.remoteTs || Date.now() - s.lastFull > FULL_EVERY;
+    let pushed = 0, pulled = 0, conflicts = 0, deleted = 0;
+    const errors = [];
     try {
+      // 1. what changed on excor.is (everything on a full sync)
+      const list = await this.api("GET", `/rooms/${s.room}/vault` + (full ? "" : `?since=${Math.max(0, s.remoteTs - 5)}`));
       const remote = {};
-      for (const r of await this.api("GET", `/rooms/${s.room}/vault`)) {
-        try { const t = this.dec(r.title); remote[t.toLowerCase()] = { title: t, body: this.dec(r.body), ts: r.ts, id: r.note_id }; } catch (e) {}
+      let ok = 0, bad = 0;
+      for (const r of list) {
+        try { const t = this.dec(r.title); remote[keyOf(safePath(t))] = { title: t, body: this.dec(r.body), ts: r.ts, id: r.note_id }; ok++; }
+        catch (e) { bad++; }
+        s.remoteTs = Math.max(s.remoteTs, r.ts || 0);
       }
+      if (bad && !ok) throw new Error("this connector link's key doesn't open the notes in that vault. Copy the link again from excor.is (nothing was changed).");
+      // 2. renames made in Obsidian: drop the old note on excor.is; the new path is sent as a new note below
+      for (const { from, to } of s.renames.splice(0)) {
+        const k = known[from];
+        try { if (k && k.id) await this.api("DELETE", `/rooms/${s.room}/vault/${k.id}`); } catch (e) { errors.push(`rename ${from}: ${e.message}`); }
+        delete known[from]; delete remote[from];
+        if (known[to]) delete known[to];
+      }
+      // 3. what's here
       const files = {};
-      for (const f of this.app.vault.getMarkdownFiles()) files[f.basename.toLowerCase()] = f;
-      const titles = new Set([...Object.keys(remote), ...Object.keys(files)]);
-      for (const low of titles) {
-        const f = files[low], r = remote[low], k = known[low] || {};
-        const local = f ? await this.app.vault.read(f) : null;
-        const lh = local === null ? null : await sha(local);
-        const localChanged = f && lh !== k.local, remoteChanged = r && r.ts !== k.remote;
-        if (f && r && local === r.body) { known[low] = { local: lh, remote: r.ts }; continue; }
-        if (f && (!r || (localChanged && !remoteChanged))) {          // new or edited here: send it
-          await this.api("PUT", `/rooms/${s.room}/vault/${await this.noteId(f.basename)}`, { title: this.enc(f.basename), body: this.enc(local) });
-          const back = (await this.api("GET", `/rooms/${s.room}/vault?since=${Math.floor(Date.now() / 1000) - 120}`)).find((x) => { try { return this.dec(x.title).toLowerCase() === low; } catch (e) { return false; } });
-          known[low] = { local: lh, remote: back ? back.ts : (r ? r.ts : 0) }; pushed++;
-        } else if (r && (!f || (remoteChanged && !localChanged))) {   // new or edited in Excoris: bring it here
-          if (f) await this.app.vault.process(f, () => r.body);
-          else await this.app.vault.create(normalizePath(r.title.replace(/[\\/:*?"<>|]/g, " ") + ".md"), r.body);
-          known[low] = { local: await sha(r.body), remote: r.ts }; pulled++;
-        } else if (f && r && localChanged && remoteChanged) {          // changed in both: keep both, never overwrite
-          const name = normalizePath(`${f.parent && f.parent.path !== "/" ? f.parent.path + "/" : ""}${f.basename} (from Excoris ${new Date(r.ts * 1000).toISOString().slice(0, 10)}).md`);
-          if (!this.app.vault.getAbstractFileByPath(name)) await this.app.vault.create(name, r.body);
-          known[low] = { local: lh, remote: r.ts }; conflicts++;
-        }
+      for (const f of this.app.vault.getMarkdownFiles()) {
+        if (this.excluded(f.path) || CONFLICT.test(f.basename)) continue;
+        files[keyOf(titleOf(f.path))] = f;
       }
-      s.lastSync = Date.now(); await this.saveData(s);
-      if (loud || conflicts) new Notice(`Excoris Sync: ${pushed} sent, ${pulled} received${conflicts ? `, ${conflicts} changed in both places (kept both copies)` : ""}.`);
+      if (s.migrate && full) {                  // from 1.0: "Ideas" on excor.is is "Projects/Ideas.md" here -> rename it there
+        const byName = {};
+        for (const f of Object.values(files)) (byName[f.basename.toLowerCase()] = byName[f.basename.toLowerCase()] || []).push(f);
+        for (const k of Object.keys(remote)) {
+          const same = byName[k] || [];
+          if (k.includes("/") || files[k] || same.length !== 1) continue;
+          const f = same[0], text = await this.app.vault.read(f);
+          try {
+            const nk = keyOf(titleOf(f.path));
+            await this.push(nk, titleOf(f.path), text, await sha(text), f);
+            await this.api("DELETE", `/rooms/${s.room}/vault/${remote[k].id}`);
+            delete remote[k];
+            remote[nk] = { title: titleOf(f.path), body: text, ts: known[nk].remote, id: known[nk].id };
+          } catch (e) { errors.push(`move ${k}: ${e.message}`); }
+        }
+        s.migrate = false;
+      }
+      const keys = new Set([...Object.keys(remote), ...Object.keys(files), ...Object.keys(known)]);
+      for (const k of keys) {
+        try {
+          const f = files[k], r = remote[k], kn = known[k];
+          const remoteThere = r ? true : (full ? false : !!(kn && kn.id));     // between full syncs, assume unchanged notes still exist
+          const remoteChanged = !!(r && (!kn || r.ts !== kn.remote));
+          let local = null, lh = null;
+          if (f) {
+            if (kn && kn.mtime === f.stat.mtime && kn.local) lh = kn.local;      // unchanged file: no need to read it
+            else { local = await this.app.vault.read(f); lh = await sha(local); }
+          }
+          const localChanged = !!(f && (!kn || lh !== kn.local));
+          if (!f && !remoteThere) { delete known[k]; continue; }
+          if (f && r && !localChanged && !remoteChanged) continue;
+          if (f && r) {
+            if (local === null) local = await this.app.vault.read(f);
+            if (local === r.body) { known[k] = { local: lh, remote: r.ts, title: r.title, id: r.id, mtime: f.stat.mtime }; continue; }
+          }
+          if (kn && !f && remoteThere && !remoteChanged) {                       // deleted here: delete there
+            await this.api("DELETE", `/rooms/${s.room}/vault/${kn.id}`); delete known[k]; deleted++;
+          } else if (kn && f && !remoteThere && !localChanged) {                  // deleted on excor.is: delete here (to trash)
+            await this.app.fileManager.trashFile(f); delete known[k]; deleted++;
+          } else if (f && (!remoteThere || (localChanged && !remoteChanged))) {   // new or edited here: send it
+            if (local === null) local = await this.app.vault.read(f);
+            await this.push(k, (kn && kn.title) || titleOf(f.path), local, lh, f, kn && kn.id); pushed++;
+          } else if (r && (!f || (remoteChanged && !localChanged))) {             // new or edited on excor.is: bring it here
+            if (f) await this.app.vault.process(f, () => r.body);
+            else {
+              let path = normalizePath(safePath(r.title) + ".md");
+              await this.ensureFolder(path);
+              if (this.app.vault.getAbstractFileByPath(path)) path = normalizePath(safePath(r.title) + " (excor.is).md");
+              const nf = await this.app.vault.create(path, r.body);
+              delete known[k];
+              known[keyOf(titleOf(nf.path))] = { local: await sha(r.body), remote: r.ts, title: r.title, id: r.id, mtime: nf.stat.mtime };
+              pulled++; continue;
+            }
+            known[k] = { local: await sha(r.body), remote: r.ts, title: r.title, id: r.id, mtime: f.stat.mtime }; pulled++;
+          } else if (f && r && localChanged && remoteChanged) {                   // changed in both: keep both, never overwrite
+            const name = normalizePath(`${titleOf(f.path)} (from Excoris ${new Date(r.ts * 1000).toISOString().slice(0, 10)}).md`);
+            if (!this.app.vault.getAbstractFileByPath(name)) await this.app.vault.create(name, r.body);
+            if (local === null) local = await this.app.vault.read(f);
+            await this.push(k, r.title, local, lh, f, r.id);                        // this device's version wins on excor.is
+            conflicts++;
+          }
+        } catch (e) { errors.push(`${k}: ${e.message}`); }
+      }
+      s.lastSync = Date.now(); if (full) s.lastFull = Date.now(); await this.saveData(s);
+      const parts = [`${pushed} sent`, `${pulled} received`];
+      if (deleted) parts.push(`${deleted} deleted`);
+      if (conflicts) parts.push(`${conflicts} changed in both places (the other version is saved as a "(from Excoris …)" copy)`);
+      if (errors.length) parts.push(`${errors.length} couldn't sync (first: ${errors[0].slice(0, 120)})`);
+      if (loud || conflicts || errors.length) new Notice("Excoris Sync: " + parts.join(", ") + ".");
     } catch (e) {
-      new Notice("Excoris Sync: " + e.message);
+      new Notice("Excoris Sync: " + e.message, 10000);
     } finally { this._busy = false; }
   }
 };
@@ -106,16 +219,22 @@ class SyncTab extends PluginSettingTab {
   constructor(app, plugin) { super(app, plugin); this.plugin = plugin; }
   display() {
     const el = this.containerEl, s = this.plugin.settings; el.empty();
-    el.createEl("p", { text: "On excor.is, open your vault, go to AIs & links, and copy the connector link for an AI that's in this vault. Paste it here. It holds the vault key, so keep it private: notes are encrypted on this device with it." });
+    el.createEl("p", { text: "On excor.is, open your vault, go to AIs & links, and copy the connector link for an AI that's in this vault. Paste it here. It holds the vault key: notes are encrypted on this device with it before they're sent." });
+    el.createEl("p", { cls: "mod-warning", text: "Keep it private: the link and key are saved in this vault's .obsidian/plugins/excoris-sync/data.json. If you sync or back up this vault with git, iCloud or a shared folder, exclude that file." });
     new Setting(el).setName("Connector link").setDesc("Looks like https://excor.is/c/agt_…/12/…/mcp")
       .addText((t) => t.setPlaceholder("https://excor.is/c/…/mcp").setValue(s.link).onChange(async (v) => {
         const m = v.trim().match(/^(https?:\/\/[^/]+)\/c\/([^/]+)\/(\d+)\/([^/]+)\/mcp/);
         s.link = v.trim();
-        if (m) { s.base = m[1]; s.token = m[2]; s.room = +m[3]; s.key = m[4]; s.known = {}; this.plugin._hk = null; }
+        if (m) { s.base = m[1]; s.token = m[2]; s.room = +m[3]; s.key = m[4]; s.known = {}; s.remoteTs = 0; s.lastFull = 0; this.plugin._hk = null; }
         await this.plugin.saveData(s);
       }));
-    new Setting(el).setName("Sync every (minutes)").addText((t) => t.setValue(String(s.everyMinutes)).onChange(async (v) => { s.everyMinutes = Math.max(1, +v || 5); await this.plugin.saveData(s); }));
+    new Setting(el).setName("Sync every (minutes)").addText((t) => t.setValue(String(s.everyMinutes)).onChange(async (v) => {
+      s.everyMinutes = Math.max(1, +v || 5); await this.plugin.saveData(s); this.plugin.schedule(); }));
+    new Setting(el).setName("Folders to keep private").setDesc("One folder per line. Notes in these folders never leave this device.")
+      .addTextArea((t) => t.setPlaceholder("Journal\nPrivate/Health").setValue(s.excluded.join("\n")).onChange(async (v) => {
+        s.excluded = v.split("\n").map((x) => x.trim().replace(/^\/|\/$/g, "")).filter(Boolean); await this.plugin.saveData(s); }));
     new Setting(el).setName("Sync now").addButton((b) => b.setButtonText("Sync").onClick(() => this.plugin.sync(true)));
+    el.createEl("p", { text: "Notes (.md) sync; images and other attachments stay on this device." });
     el.createEl("p", { text: s.lastSync ? "Last sync: " + new Date(s.lastSync).toLocaleString() : "Not synced yet." });
   }
 }
