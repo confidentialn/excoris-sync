@@ -6,10 +6,16 @@ Keep an Obsidian vault in step with an end-to-end encrypted **Exodus Vault** on 
 
 ## What it does
 
-- Two-way sync of Markdown notes between this vault and one Exodus Vault.
-- Notes are encrypted **on your device** with your vault key before they're sent. Excoris stores only ciphertext and can't read them.
-- Never silently overwrites: if a note changed in both places since the last sync, you get both copies (`Note (from Excoris 2026-12-03).md`).
-- Never deletes notes.
+- **Notes:** two-way sync of Markdown notes between this vault and one Exodus Vault, keeping your folders.
+- **Attachments:** images, PDFs, audio and any other files, up to 25 MB each (2 GB per vault).
+- **Settings, themes and plugins (optional):** appearance, hotkeys, core plugin settings, themes, CSS snippets, and community plugins with their settings, so every device matches. Off until you turn it on.
+- **Version history:** every earlier version of a note is kept for a year (up to 100 per note). Open a note and run **Show version history of this note** to view or restore one. Earlier versions of files are kept for 30 days.
+- **Recover deleted notes** from the last year with the **Recover deleted notes** command.
+- **End-to-end encrypted:** note titles and text, file names and file contents are encrypted **on your device** with your vault key before they're sent. Excoris stores only ciphertext and can't read them.
+- **Never silently overwrites:** if something changed in both places since the last sync, you get both copies (`Note (from Excoris 2026-12-03).md`).
+- **Deletes carefully:** deleting a note or file here deletes it on excor.is (it stays in version history), and deletions on excor.is go to your trash here. A note this device can't decrypt is never treated as deleted, and a sync that would delete many files at once stops and tells you instead.
+- **Private folders:** list folders that never leave this device.
+- **Your AIs can use it:** Claude, ChatGPT, Cursor and other AIs connected to the same Exodus Vault can read and add notes while they work.
 - Syncs a few seconds after you edit, every few minutes in the background, and on demand (ribbon icon or the **Sync now** command).
 
 ## Setup
@@ -23,8 +29,8 @@ The link contains your vault key, so keep it private.
 ## Disclosures
 
 - **Account required:** you need an Excoris account and an Exodus Vault on excor.is (free).
-- **Network use:** the plugin talks only to the Excoris server in your connector link (`https://excor.is` by default) to send and receive your encrypted notes. Nothing else is sent: no analytics or telemetry.
-- **Files outside the vault:** none. Settings (including the connector link) are stored in this plugin's `data.json` in your vault's `.obsidian` folder.
+- **Network use:** the plugin talks only to the Excoris server in your connector link (`https://excor.is` by default) to send and receive your encrypted notes and files. Nothing else is sent: no analytics or telemetry.
+- **Files outside the vault:** none. Settings (including the connector link) are stored in this plugin's `data.json` in your vault's config folder. That file is never synced.
 - **Payments:** the plugin itself is free. Excoris has optional paid features on its website; the plugin doesn't need them.
 
 ## Privacy and security
@@ -35,7 +41,7 @@ The link contains your vault key, so keep it private.
 
 ## Credits
 
-Includes [TweetNaCl.js](https://tweetnacl.js.org) (public domain) for encryption.
+Includes [TweetNaCl.js](https://tweetnacl.js.org) 1.0.3 (public domain) for encryption, unminified. The readable source is in `src/`.
 
 ## Licence
 
